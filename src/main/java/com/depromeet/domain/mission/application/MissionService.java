@@ -11,6 +11,9 @@ import com.depromeet.domain.missionRecord.dao.MissionRecordRepository;
 import com.depromeet.domain.missionRecord.domain.ImageUploadStatus;
 import com.depromeet.domain.missionRecord.domain.MissionRecord;
 import com.depromeet.domain.missionRecord.dto.response.MissionRecordSummaryResponse;
+import com.depromeet.domain.reaction.dao.ReactionRepository;
+import com.depromeet.domain.reaction.dto.ReactionCountDto;
+import com.depromeet.domain.reaction.dto.response.ReactionCountResponse;
 import com.depromeet.global.error.exception.CustomException;
 import com.depromeet.global.error.exception.ErrorCode;
 import com.depromeet.global.util.MemberUtil;
@@ -39,6 +42,7 @@ public class MissionService {
     private final MissionRepository missionRepository;
     private final MemberRelationRepository memberRelationRepository;
     private final MissionRecordRepository missionRecordRepository;
+    private final ReactionRepository reactionRepository;
     private final MemberUtil memberUtil;
     private final SecurityUtil securityUtil;
 
@@ -116,7 +120,7 @@ public class MissionService {
             throw new CustomException(ErrorCode.MISSION_STATUS_MISMATCH);
         }
 
-        return results;
+        return attachReactions(results);
     }
 
     @Transactional(readOnly = true)
@@ -200,7 +204,39 @@ public class MissionService {
                 Comparator.comparing(
                         response -> response.missionStatus() == MissionStatus.COMPLETED ? 0 : 1));
 
-        return FollowMissionFindAllResponse.of(symbolStack, findAllResponses);
+        return FollowMissionFindAllResponse.of(symbolStack, attachReactions(findAllResponses));
+    }
+
+    // 완료된 미션의 이모지별 리액션 수를 한 번의 쿼리로 채운다. (클라이언트의 기록별 리액션 조회 N+1 제거)
+    private List<MissionFindAllResponse> attachReactions(List<MissionFindAllResponse> responses) {
+        List<Long> completedRecordIds =
+                responses.stream()
+                        .filter(response -> response.missionStatus() == MissionStatus.COMPLETED)
+                        .map(MissionFindAllResponse::missionRecordId)
+                        .toList();
+        if (completedRecordIds.isEmpty()) {
+            return responses;
+        }
+
+        Map<Long, List<ReactionCountResponse>> reactionsByRecordId =
+                reactionRepository.countGroupByEmojiByMissionRecordIdIn(completedRecordIds).stream()
+                        .sorted(Comparator.comparing(ReactionCountDto::count).reversed())
+                        .collect(
+                                Collectors.groupingBy(
+                                        ReactionCountDto::missionRecordId,
+                                        Collectors.mapping(
+                                                dto ->
+                                                        new ReactionCountResponse(
+                                                                dto.emojiType(), dto.count()),
+                                                Collectors.toList())));
+
+        return responses.stream()
+                .map(
+                        response ->
+                                response.withReactions(
+                                        reactionsByRecordId.getOrDefault(
+                                                response.missionRecordId(), List.of())))
+                .toList();
     }
 
     @Transactional(readOnly = true)

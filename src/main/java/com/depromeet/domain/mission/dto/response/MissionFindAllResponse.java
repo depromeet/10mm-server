@@ -5,8 +5,10 @@ import com.depromeet.domain.mission.domain.DurationStatus;
 import com.depromeet.domain.mission.domain.Mission;
 import com.depromeet.domain.mission.domain.MissionCategory;
 import com.depromeet.domain.mission.domain.MissionVisibility;
+import com.depromeet.domain.reaction.dto.response.ReactionCountResponse;
 import io.swagger.v3.oas.annotations.media.Schema;
 import java.time.LocalDateTime;
+import java.util.List;
 
 public record MissionFindAllResponse(
         @Schema(description = "미션 ID", defaultValue = "1") Long missionId,
@@ -20,7 +22,9 @@ public record MissionFindAllResponse(
         @Schema(description = "미션 정렬 값", defaultValue = "1") Integer sort,
         @Schema(description = "미션 상태", defaultValue = "1") MissionStatus missionStatus,
         @Schema(description = "인증 TTL 종료 시간", defaultValue = "NONE") LocalDateTime ttlFinishedAt,
-        @Schema(description = "인증필요인경우 recordId", defaultValue = "1") Long missionRecordId) {
+        @Schema(description = "인증필요인경우 recordId", defaultValue = "1") Long missionRecordId,
+        @Schema(description = "당일 완료 기록의 이모지별 리액션 수 (완료 상태가 아니면 빈 배열)")
+                List<ReactionCountResponse> reactions) {
 
     public static MissionFindAllResponse of(
             Mission mission,
@@ -38,6 +42,23 @@ public record MissionFindAllResponse(
                 mission.getSort(),
                 missionStatus,
                 ttlFinishedAt,
-                missionRecordId);
+                missionRecordId,
+                List.of());
+    }
+
+    public MissionFindAllResponse withReactions(List<ReactionCountResponse> reactions) {
+        return new MissionFindAllResponse(
+                missionId,
+                name,
+                content,
+                category,
+                visibility,
+                durationStatus,
+                archiveStatus,
+                sort,
+                missionStatus,
+                ttlFinishedAt,
+                missionRecordId,
+                reactions);
     }
 }
