@@ -10,7 +10,7 @@ public enum UrlConstants {
     DEV_SERVER_URL("https://dev-api.10mm.site"),
     LOCAL_SERVER_URL("http://localhost:8080"),
 
-    PROD_DOMAIN_URL("https://www.10mm.site"),
+    PROD_DOMAIN_URL("https://tenmm.app"),
     DEV_DOMAIN_URL("https://www.dev.10mm.site"),
     LOCAL_DOMAIN_URL("http://localhost:3000"),
     LOCAL_SECURE_DOMAIN_URL("https://localhost:3000"),
