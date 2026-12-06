@@ -38,6 +38,13 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
                 .orElse(null);
     }
 
+    private static String extractRefreshTokenFromHeader(HttpServletRequest request) {
+        return Optional.ofNullable(request.getHeader(REFRESH_TOKEN_HEADER))
+                .filter(header -> header.startsWith(TOKEN_PREFIX))
+                .map(header -> header.replace(TOKEN_PREFIX, ""))
+                .orElse(null);
+    }
+
     @Override
     protected void doFilterInternal(
             HttpServletRequest request, HttpServletResponse response, FilterChain filterChain)
@@ -53,6 +60,19 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
                     jwtTokenService.retrieveAccessToken(accessTokenHeaderValue);
             if (accessTokenDto != null) {
                 setAuthenticationToContext(accessTokenDto.memberId(), accessTokenDto.memberRole());
+                filterChain.doFilter(request, response);
+                return;
+            }
+
+            // 헤더 AT가 만료되었고 헤더 RT가 유효하면 AT만 재발급해 응답 헤더로 내려준다.
+            // RT는 회전하지 않는다. 동시에 나가는 여러 요청이 같은 RT로 재발급을 시도해도 서로를 무효화하지 않게 하기 위함이다.
+            Optional<AccessTokenDto> reissuedAccessToken =
+                    reissueAccessTokenByHeader(
+                            accessTokenHeaderValue, extractRefreshTokenFromHeader(request));
+            if (reissuedAccessToken.isPresent()) {
+                AccessTokenDto accessToken = reissuedAccessToken.get();
+                response.setHeader(ACCESS_TOKEN_HEADER, TOKEN_PREFIX + accessToken.tokenValue());
+                setAuthenticationToContext(accessToken.memberId(), accessToken.memberRole());
                 filterChain.doFilter(request, response);
                 return;
             }
@@ -79,8 +99,10 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
         // RT 유효하면 파싱, 유효하지 않으면 null 반환
         RefreshTokenDto refreshTokenDto = jwtTokenService.retrieveRefreshToken(refreshTokenValue);
 
-        // AT가 만료되었고, RT가 유효하면 AT, RT 재발급
-        if (reissuedAccessToken.isPresent() && refreshTokenDto != null) {
+        // AT가 만료되었고, RT가 유효하며 두 토큰의 회원이 같으면 AT, RT 재발급
+        if (reissuedAccessToken.isPresent()
+                && refreshTokenDto != null
+                && reissuedAccessToken.get().memberId().equals(refreshTokenDto.memberId())) {
             AccessTokenDto accessToken = reissuedAccessToken.get(); // 재발급된 AT
             RefreshTokenDto refreshToken =
                     jwtTokenService.createRefreshTokenDto(refreshTokenDto.memberId());
@@ -99,6 +121,28 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
 
         // AT, RT가 모두 만료된 경우 실패
         filterChain.doFilter(request, response);
+    }
+
+    private Optional<AccessTokenDto> reissueAccessTokenByHeader(
+            String accessTokenValue, String refreshTokenValue) {
+        if (refreshTokenValue == null) {
+            return Optional.empty();
+        }
+
+        AccessTokenDto reissuedAccessToken =
+                jwtTokenService.reissueAccessTokenIfExpired(accessTokenValue);
+        if (reissuedAccessToken == null) {
+            return Optional.empty();
+        }
+
+        // 다른 회원의 만료된 AT와 내 RT를 조합해 재발급받지 못하도록 회원 일치 여부를 확인한다.
+        RefreshTokenDto refreshTokenDto = jwtTokenService.retrieveRefreshToken(refreshTokenValue);
+        if (refreshTokenDto == null
+                || !refreshTokenDto.memberId().equals(reissuedAccessToken.memberId())) {
+            return Optional.empty();
+        }
+
+        return Optional.of(reissuedAccessToken);
     }
 
     private void setAuthenticationToContext(Long memberId, MemberRole memberRole) {
