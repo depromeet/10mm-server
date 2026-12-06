@@ -12,6 +12,10 @@ spring:
   threads:
     virtual:
       enabled: true
+  mvc:
+    servlet:
+      # 첫 요청에서 DispatcherServlet을 초기화하지 않도록 기동 시점에 초기화한다.
+      load-on-startup: 1
 
 swagger:
   version: ${SWAGGER_VERSION:default}
