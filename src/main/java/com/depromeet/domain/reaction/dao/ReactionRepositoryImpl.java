@@ -7,6 +7,7 @@ import static com.querydsl.core.types.Projections.*;
 
 import com.depromeet.domain.reaction.domain.EmojiType;
 import com.depromeet.domain.reaction.domain.Reaction;
+import com.depromeet.domain.reaction.dto.ReactionCountDto;
 import com.querydsl.jpa.impl.JPAQueryFactory;
 import java.util.List;
 import java.util.Map;
@@ -38,6 +39,22 @@ public class ReactionRepositoryImpl implements ReactionRepositoryCustom {
                 .fetchJoin()
                 .where(reaction.missionRecord.id.in(missionRecordIds))
                 .orderBy(reaction.createdAt.desc())
+                .fetch();
+    }
+
+    @Override
+    public List<ReactionCountDto> countGroupByEmojiByMissionRecordIdIn(
+            List<Long> missionRecordIds) {
+        return jpaQueryFactory
+                .select(
+                        constructor(
+                                ReactionCountDto.class,
+                                reaction.missionRecord.id,
+                                reaction.emojiType,
+                                reaction.count()))
+                .from(reaction)
+                .where(reaction.missionRecord.id.in(missionRecordIds))
+                .groupBy(reaction.missionRecord.id, reaction.emojiType)
                 .fetch();
     }
 }

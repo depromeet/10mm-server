@@ -21,6 +21,10 @@ import com.depromeet.domain.mission.dto.response.MissionStatus;
 import com.depromeet.domain.mission.dto.response.MissionUpdateResponse;
 import com.depromeet.domain.missionRecord.dao.MissionRecordRepository;
 import com.depromeet.domain.missionRecord.domain.MissionRecord;
+import com.depromeet.domain.reaction.dao.ReactionRepository;
+import com.depromeet.domain.reaction.domain.EmojiType;
+import com.depromeet.domain.reaction.domain.Reaction;
+import com.depromeet.domain.reaction.dto.response.ReactionCountResponse;
 import com.depromeet.global.security.PrincipalDetails;
 import com.depromeet.global.util.MemberUtil;
 import jakarta.persistence.EntityManagerFactory;
@@ -52,6 +56,7 @@ class MissionServiceTest {
     @Autowired private MemberUtil memberUtil;
     @Autowired private MissionRecordRepository missionRecordRepository;
     @Autowired private EntityManagerFactory entityManagerFactory;
+    @Autowired private ReactionRepository reactionRepository;
 
     @BeforeEach
     void setUp() {
@@ -199,6 +204,50 @@ class MissionServiceTest {
         assertThat(missionList)
                 .extracting("missionStatus", "ttlFinishedAt", "missionRecordId")
                 .containsExactly(tuple(MissionStatus.REQUIRED, deadline, record.getId()));
+    }
+
+    @Test
+    void 미션_리스트는_완료된_미션의_이모지별_리액션_수를_함께_조회한다() {
+        // given
+        LocalDateTime now = LocalDateTime.now();
+        Mission completed = saveMission("completed", now.minusDays(3));
+        saveMission("none", now.minusDays(3));
+        MissionRecord record = saveCompletedRecord(completed, now);
+        Member reactor1 =
+                memberRepository.save(
+                        Member.createNormalMember(
+                                OauthInfo.createOauthInfo(null, null, null), "reactor1"));
+        Member reactor2 =
+                memberRepository.save(
+                        Member.createNormalMember(
+                                OauthInfo.createOauthInfo(null, null, null), "reactor2"));
+        Member reactor3 =
+                memberRepository.save(
+                        Member.createNormalMember(
+                                OauthInfo.createOauthInfo(null, null, null), "reactor3"));
+        reactionRepository.save(Reaction.createReaction(EmojiType.FIRE, reactor1, record));
+        reactionRepository.save(Reaction.createReaction(EmojiType.FIRE, reactor2, record));
+        reactionRepository.save(Reaction.createReaction(EmojiType.BLUE_HEART, reactor3, record));
+
+        // when
+        List<MissionFindAllResponse> missionList = missionService.findAllMission();
+
+        // then
+        MissionFindAllResponse completedResponse =
+                missionList.stream()
+                        .filter(response -> response.name().equals("completed"))
+                        .findFirst()
+                        .orElseThrow();
+        MissionFindAllResponse noneResponse =
+                missionList.stream()
+                        .filter(response -> response.name().equals("none"))
+                        .findFirst()
+                        .orElseThrow();
+        assertThat(completedResponse.reactions())
+                .containsExactly(
+                        new ReactionCountResponse(EmojiType.FIRE, 2L),
+                        new ReactionCountResponse(EmojiType.BLUE_HEART, 1L));
+        assertThat(noneResponse.reactions()).isEmpty();
     }
 
     private Mission saveMission(String name, LocalDateTime startedAt) {
