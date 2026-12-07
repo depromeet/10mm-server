@@ -1,0 +1,353 @@
+name: OCI Bastion SSH
+description: >
+  GitHub OIDC로 OCI에 인증(oci-oidc-auth)한 뒤 OCI Bastion 세션(기본: 관리형 SSH)을 열고,
+  프라이빗 서브넷의 대상 VM에 접속할 수 있는 ~/.ssh/config Host 별칭을 만든다.
+  관리형 SSH는 일회용 키가 VM에 주입되므로 장기 SSH 키가 필요 없다(대상 VM의 Bastion 플러그인이
+  동작해야 한다). 선택 옵션인 포트 포워딩은 VM에 등록된 키(ssh-private-key)로 로그인한다.
+  호출하는 job에 `permissions: id-token: write`가 있어야 하며, 같은 job의 마지막에
+  `if: always()`로 `oci-bastion-ssh-cleanup` 액션을 반드시 실행해 세션과 키를 정리해야 한다.
+  (composite action에는 post 단계가 없다.)
+
+inputs:
+  oci-domain-url:
+    description: OCI IAM Identity Domain URL
+    required: true
+  oci-client-id:
+    description: 토큰 교환용 Confidential Application client id
+    required: true
+  oci-client-secret:
+    description: 토큰 교환용 Confidential Application client secret
+    required: true
+  oci-tenancy:
+    description: 테넌시 OCID
+    required: true
+  oci-region:
+    description: 리전 식별자. 예) ap-chuncheon-1
+    required: true
+  oidc-audience:
+    description: GitHub OIDC 토큰 audience (Identity Propagation Trust의 client claim 값과 같아야 한다)
+    required: false
+    default: tenminute-oci-token-exchange
+  bastion-id:
+    description: Bastion OCID
+    required: true
+  session-type:
+    description: >
+      Bastion 세션 유형. managed-ssh(기본) 또는 port-forwarding.
+      managed-ssh는 대상 VM의 Bastion 플러그인이 응답해야 하며, 일회용 키로 VM에 로그인한다.
+      port-forwarding은 VM에 등록된 키(ssh-private-key)로 로그인한다.
+    required: false
+    default: managed-ssh
+  target-instance-id:
+    description: 대상 VM(인스턴스) OCID. managed-ssh일 때 필요하다.
+    required: false
+    default: ""
+  target-private-ip:
+    description: 대상 VM 사설 IP
+    required: true
+  ssh-private-key:
+    description: >
+      session-type이 port-forwarding일 때만 필요한 VM 로그인용 개인 키(VM의 authorized_keys에 등록된 키) 전체.
+      managed-ssh에서는 쓰지 않는다.
+    required: false
+    default: ""
+  ssh-known-hosts:
+    description: >
+      (선택) 대상 VM의 host key를 고정하는 known_hosts 내용. 줄마다 `<호스트> <키종류> <키>` 형식이며
+      호스트 필드는 무시하고 키 종류와 키 값만 사용한다. 비우면 최초 접속 시 accept-new로 기록한다(경고).
+      session-type과 무관하게 쓸 수 있다.
+    required: false
+    default: ""
+  check-login:
+    description: >
+      true이면 VM에 실제로 ssh 로그인해 확인한다. false이면 로그인 없이 Bastion을 거쳐
+      VM:22의 SSH 배너만 읽어 경로를 확인한다.
+    required: false
+    default: "true"
+  target-os-username:
+    description: 대상 VM의 OS 사용자
+    required: false
+    default: ubuntu
+  host-alias:
+    description: ~/.ssh/config에 만들 Host 별칭
+    required: false
+    default: oci-deploy-target
+  session-ttl:
+    description: 세션 TTL(초)
+    required: false
+    default: "1800"
+  session-name:
+    description: 세션 표시 이름. 비우면 gha-<run_id>-<run_attempt>-<job>
+    required: false
+    default: ""
+  oci-cli-version:
+    description: 설치할 oci-cli 버전(고정)
+    required: false
+    default: 3.97.1
+
+outputs:
+  session-id:
+    description: 생성한 Bastion 세션 OCID
+    value: ${{ steps.session.outputs.session-id }}
+  host-alias:
+    description: 만들어 둔 ssh Host 별칭
+    value: ${{ inputs.host-alias }}
+
+runs:
+  using: composite
+  steps:
+    - name: Authenticate to OCI with GitHub OIDC
+      uses: ./.github/actions/oci-oidc-auth
+      with:
+        domain-url: ${{ inputs.oci-domain-url }}
+        client-id: ${{ inputs.oci-client-id }}
+        client-secret: ${{ inputs.oci-client-secret }}
+        tenancy: ${{ inputs.oci-tenancy }}
+        region: ${{ inputs.oci-region }}
+        audience: ${{ inputs.oidc-audience }}
+        oci-cli-version: ${{ inputs.oci-cli-version }}
+
+    - name: Generate one-time SSH key
+      shell: bash
+      run: |
+        set -euo pipefail
+        umask 077
+        mkdir -p "$HOME/.ssh"
+        chmod 700 "$HOME/.ssh"
+        key="$HOME/.ssh/oci_bastion_ed25519"
+        rm -f "$key" "$key.pub"
+        ssh-keygen -q -t ed25519 -N '' -C "gha-${GITHUB_RUN_ID}" -f "$key"
+        chmod 600 "$key"
+
+    - name: Install target login key
+      shell: bash
+      env:
+        SESSION_TYPE: ${{ inputs.session-type }}
+        CHECK_LOGIN: ${{ inputs.check-login }}
+        SSH_PRIVATE_KEY: ${{ inputs.ssh-private-key }}
+      run: |
+        set -euo pipefail
+        umask 077
+        if [ "$SESSION_TYPE" != "port-forwarding" ]; then
+          echo "session-type=$SESSION_TYPE: 일회용 키로 로그인하므로 별도 로그인 키가 필요 없습니다"
+          exit 0
+        fi
+        if [ -z "$SSH_PRIVATE_KEY" ]; then
+          if [ "$CHECK_LOGIN" = "true" ]; then
+            echo "::error::port-forwarding 세션은 VM 로그인용 개인 키(ssh-private-key)가 필요합니다"
+            exit 1
+          fi
+          echo "로그인 키 없음 (check-login=false)"
+          exit 0
+        fi
+        key="$HOME/.ssh/oci_target_key"
+        printf '%s\n' "$SSH_PRIVATE_KEY" > "$key"
+        chmod 600 "$key"
+        # 키 형식만 검증한다(공개키 도출). 키 내용은 출력하지 않는다.
+        if ! ssh-keygen -y -f "$key" > /dev/null 2>&1; then
+          rm -f "$key"
+          echo "::error::ssh-private-key 형식이 올바르지 않습니다"
+          exit 1
+        fi
+
+    - name: Create Bastion session
+      id: session
+      shell: bash
+      env:
+        SESSION_TYPE: ${{ inputs.session-type }}
+        BASTION_ID: ${{ inputs.bastion-id }}
+        TARGET_INSTANCE_ID: ${{ inputs.target-instance-id }}
+        TARGET_PRIVATE_IP: ${{ inputs.target-private-ip }}
+        TARGET_OS_USERNAME: ${{ inputs.target-os-username }}
+        SESSION_TTL: ${{ inputs.session-ttl }}
+        SESSION_NAME: ${{ inputs.session-name }}
+      run: |
+        set -euo pipefail
+        session_name="${SESSION_NAME:-gha-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${GITHUB_JOB}}"
+
+        # oci-oidc-auth가 만든 OCI 세션 토큰(UPST)으로 인증한다.
+        oci_cli() { oci --config-file "$RUNNER_TEMP/oci-session/config" --auth security_token "$@"; }
+
+        # 로그에 OCID와 IP가 남지 않도록 가린다.
+        redact() { sed -E 's/ocid1\.[A-Za-z0-9._-]+/<ocid>/g; s/[0-9]{1,3}(\.[0-9]{1,3}){3}/<ip>/g'; }
+
+        case "$SESSION_TYPE" in
+          port-forwarding)
+            type_args=(create-port-forwarding --target-private-ip "$TARGET_PRIVATE_IP" --target-port 22)
+            ;;
+          managed-ssh)
+            [ -n "$TARGET_INSTANCE_ID" ] || { echo "::error::managed-ssh는 target-instance-id가 필요합니다"; exit 1; }
+            type_args=(create-managed-ssh --target-resource-id "$TARGET_INSTANCE_ID" \
+              --target-private-ip "$TARGET_PRIVATE_IP" --target-os-username "$TARGET_OS_USERNAME" --target-port 22)
+            ;;
+          *)
+            echo "::error::session-type은 port-forwarding 또는 managed-ssh여야 합니다"
+            exit 1
+            ;;
+        esac
+
+        # 상태 문구가 JSON 앞에 붙을 수 있으므로 --query로 필요한 값만 뽑는다.
+        # (세션 OCID, 실패 원인 조회용 work request OCID)
+        create_out="$(oci_cli bastion session "${type_args[@]}" \
+          --bastion-id "$BASTION_ID" \
+          --display-name "$session_name" \
+          --key-type PUB \
+          --ssh-public-key-file "$HOME/.ssh/oci_bastion_ed25519.pub" \
+          --session-ttl "$SESSION_TTL" \
+          --query '[data.id, "opc-work-request-id"]' 2> "$RUNNER_TEMP/oci-create.err")" || {
+          echo "::error::Bastion 세션 생성 요청이 실패했습니다"
+          redact < "$RUNNER_TEMP/oci-create.err" >&2
+          rm -f "$RUNNER_TEMP/oci-create.err"
+          exit 1
+        }
+        rm -f "$RUNNER_TEMP/oci-create.err"
+        session_id="$(jq -r '.[0] // empty' <<< "$create_out")"
+        work_request_id="$(jq -r '.[1] // empty' <<< "$create_out")"
+
+        case "$session_id" in
+          ocid1.bastionsession.*) ;;
+          *) echo "::error::세션 OCID를 받지 못했습니다"; exit 1 ;;
+        esac
+        # 이후 단계가 실패해도 정리 단계에서 지울 수 있도록 먼저 내보낸다.
+        echo "session-id=$session_id" >> "$GITHUB_OUTPUT"
+
+        # 실패 원인(세션 lifecycle-details와 work request 오류)을 출력한다.
+        report_failure() {
+          local details wr_errors
+          details="$(oci_cli bastion session get --session-id "$session_id" \
+            --query 'data."lifecycle-details"' --raw-output 2>/dev/null | redact)" || details=""
+          echo "::group::Bastion 세션 실패 원인"
+          echo "lifecycle-details: ${details:-(없음)}"
+          if [ -n "$work_request_id" ]; then
+            wr_errors="$(oci_cli bastion work-request-error list --work-request-id "$work_request_id" --all \
+              --query 'data[].message' 2>/dev/null | jq -r '.[]?' 2>/dev/null | redact)" || wr_errors=""
+            echo "work request errors:"
+            echo "${wr_errors:-(없음)}"
+          fi
+          echo "::endgroup::"
+        }
+
+        # 상한 10분(5초 x 120). managed-ssh는 대상 VM의 Bastion 플러그인(에이전트)이 응답하지 않으면 계속 CREATING에 머물다 FAILED가 된다.
+        max_attempts=120
+        state=""
+        for ((i = 1; i <= max_attempts; i++)); do
+          state="$(oci_cli bastion session get --session-id "$session_id" \
+            --query 'data."lifecycle-state"' --raw-output 2>/dev/null)" || state="UNKNOWN"
+          echo "[$i/$max_attempts] session lifecycle-state: $state"
+          case "$state" in
+            ACTIVE) break ;;
+            FAILED|DELETING|DELETED)
+              report_failure
+              echo "::error::Bastion 세션이 $state 상태가 되었습니다"
+              exit 1
+              ;;
+          esac
+          sleep 5
+        done
+        if [ "$state" != "ACTIVE" ]; then
+          report_failure
+          echo "::error::Bastion 세션이 10분 안에 ACTIVE가 되지 않았습니다 (마지막 상태: $state, 유형: $SESSION_TYPE)"
+          exit 1
+        fi
+
+    - name: Configure ssh host alias
+      shell: bash
+      env:
+        SESSION_TYPE: ${{ inputs.session-type }}
+        SESSION_ID: ${{ steps.session.outputs.session-id }}
+        OCI_REGION: ${{ inputs.oci-region }}
+        TARGET_PRIVATE_IP: ${{ inputs.target-private-ip }}
+        TARGET_OS_USERNAME: ${{ inputs.target-os-username }}
+        HOST_ALIAS: ${{ inputs.host-alias }}
+        SSH_KNOWN_HOSTS: ${{ inputs.ssh-known-hosts }}
+      run: |
+        set -euo pipefail
+        umask 077
+        [[ "$OCI_REGION" =~ ^[a-z0-9-]+$ ]] || { echo "::error::잘못된 리전 값"; exit 1; }
+        [[ "$HOST_ALIAS" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "::error::잘못된 host-alias 값"; exit 1; }
+        [[ "$TARGET_PRIVATE_IP" =~ ^[0-9.]+$ ]] || { echo "::error::잘못된 사설 IP 값"; exit 1; }
+        [[ "$TARGET_OS_USERNAME" =~ ^[a-z_][a-z0-9_-]*$ ]] || { echo "::error::잘못된 OS 사용자 값"; exit 1; }
+
+        bastion_key="$HOME/.ssh/oci_bastion_ed25519"
+        bastion_known_hosts="$HOME/.ssh/oci_bastion_known_hosts"
+        target_known_hosts="$HOME/.ssh/oci_target_known_hosts"
+        : > "$bastion_known_hosts"
+        : > "$target_known_hosts"
+
+        # VM 로그인 키: port-forwarding은 VM에 등록된 키, managed-ssh는 일회용 키(세션이 VM에 주입한다)
+        login_key="$bastion_key"
+        if [ "$SESSION_TYPE" = "port-forwarding" ] && [ -f "$HOME/.ssh/oci_target_key" ]; then
+          login_key="$HOME/.ssh/oci_target_key"
+        fi
+
+        # VM host key: 값이 있으면 고정(StrictHostKeyChecking yes), 없으면 최초 접속 시 기록(accept-new).
+        # 호스트 필드는 무시하고 별칭(HostKeyAlias)에 키를 묶는다.
+        if [ -n "$SSH_KNOWN_HOSTS" ]; then
+          printf '%s\n' "$SSH_KNOWN_HOSTS" \
+            | awk -v alias="$HOST_ALIAS" 'NF >= 3 && $1 !~ /^[#@]/ { print alias, $2, $3 }' > "$target_known_hosts"
+          if [ ! -s "$target_known_hosts" ]; then
+            echo "::error::ssh-known-hosts에서 유효한 host key 줄을 찾지 못했습니다"
+            exit 1
+          fi
+          host_check=yes
+        else
+          echo "::warning::ssh-known-hosts가 없어 VM host key를 고정하지 않고 최초 접속 시 기록합니다"
+          host_check=accept-new
+        fi
+
+        # Bastion 호스트 키는 일회용 러너라 최초 접속 시 accept-new로 기록한다.
+        {
+          echo "# BEGIN oci-bastion-ssh $HOST_ALIAS"
+          echo "Host $HOST_ALIAS"
+          echo "  HostName $TARGET_PRIVATE_IP"
+          echo "  HostKeyAlias $HOST_ALIAS"
+          echo "  User $TARGET_OS_USERNAME"
+          echo "  IdentityFile $login_key"
+          echo "  IdentitiesOnly yes"
+          echo "  StrictHostKeyChecking $host_check"
+          echo "  UserKnownHostsFile $target_known_hosts"
+          echo "  ServerAliveInterval 30"
+          echo "  ServerAliveCountMax 4"
+          echo "  ProxyCommand ssh -i $bastion_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=$bastion_known_hosts -W %h:%p -p 22 ${SESSION_ID}@host.bastion.${OCI_REGION}.oci.oraclecloud.com"
+          echo "# END oci-bastion-ssh $HOST_ALIAS"
+        } >> "$HOME/.ssh/config"
+        chmod 600 "$HOME/.ssh/config"
+
+    - name: Verify connectivity
+      shell: bash
+      env:
+        CHECK_LOGIN: ${{ inputs.check-login }}
+        HOST_ALIAS: ${{ inputs.host-alias }}
+        SESSION_ID: ${{ steps.session.outputs.session-id }}
+        OCI_REGION: ${{ inputs.oci-region }}
+        TARGET_PRIVATE_IP: ${{ inputs.target-private-ip }}
+      run: |
+        set -euo pipefail
+        if [ "$CHECK_LOGIN" = "true" ]; then
+          # 연결 직후에는 경로가 늦게 열릴 수 있어 몇 번 재시도한다.
+          for attempt in 1 2 3 4 5 6; do
+            if ssh -o BatchMode=yes -o ConnectTimeout=20 "$HOST_ALIAS" true; then
+              echo "ssh via Bastion OK"
+              exit 0
+            fi
+            echo "ssh attempt $attempt failed; retrying in 10s"
+            sleep 10
+          done
+          echo "::error::Bastion을 거친 ssh 접속에 실패했습니다"
+          exit 1
+        fi
+
+        # 로그인 없이 Bastion 경유로 VM:22에 연결해 SSH 배너만 읽는다.
+        for attempt in 1 2 3 4 5 6; do
+          banner="$({ sleep 4; } | ssh -i "$HOME/.ssh/oci_bastion_ed25519" -o BatchMode=yes -o IdentitiesOnly=yes \
+            -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$HOME/.ssh/oci_bastion_known_hosts" \
+            -o ConnectTimeout=20 -W "${TARGET_PRIVATE_IP}:22" -p 22 \
+            "${SESSION_ID}@host.bastion.${OCI_REGION}.oci.oraclecloud.com" 2>/dev/null | head -c 64 | head -n 1)" || true
+          case "$banner" in
+            SSH-2.0-*) echo "Bastion 경로 OK (SSH 배너 수신, 로그인 안 함)"; exit 0 ;;
+          esac
+          echo "banner check attempt $attempt failed; retrying in 5s"
+          sleep 5
+        done
+        echo "::error::Bastion을 거쳐 VM:22의 SSH 배너를 읽지 못했습니다"
+        exit 1

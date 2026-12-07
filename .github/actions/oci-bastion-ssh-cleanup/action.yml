@@ -1,0 +1,80 @@
+name: OCI Bastion SSH cleanup
+description: >
+  oci-bastion-ssh 액션이 만든 Bastion 세션을 삭제하고 일회용 SSH 키, VM 로그인 키, OCI 세션 토큰과 키를 지운다.
+  oci-oidc-auth가 만든 세션 토큰을 재사용하므로 별도 인증 입력이 필요 없다.
+  job의 마지막 단계에서 `if: always()`로 실행한다. 세션이 만들어지지 않았거나 정리에 실패해도
+  job을 실패시키지 않는다(세션은 TTL이 지나면 어차피 만료된다).
+
+inputs:
+  bastion-id:
+    description: Bastion OCID
+    required: true
+  session-id:
+    description: oci-bastion-ssh 액션의 session-id output. 비어 있어도 표시 이름으로 찾아 지운다.
+    required: false
+    default: ""
+  session-name:
+    description: 세션 표시 이름. 비우면 gha-<run_id>-<run_attempt>-<job>
+    required: false
+    default: ""
+  host-alias:
+    description: oci-bastion-ssh에서 쓴 Host 별칭
+    required: false
+    default: oci-deploy-target
+
+runs:
+  using: composite
+  steps:
+    - name: Delete Bastion session
+      shell: bash
+      env:
+        BASTION_ID: ${{ inputs.bastion-id }}
+        SESSION_ID: ${{ inputs.session-id }}
+        SESSION_NAME: ${{ inputs.session-name }}
+      run: |
+        set -uo pipefail
+        session_name="${SESSION_NAME:-gha-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${GITHUB_JOB}}"
+
+        config="$RUNNER_TEMP/oci-session/config"
+        if ! command -v oci >/dev/null 2>&1 || [ ! -f "$config" ]; then
+          echo "OCI 인증 정보가 없어 세션 삭제를 건너뜁니다 (세션이 만들어지기 전에 실패한 것으로 보임)"
+          exit 0
+        fi
+        oci_cli() { oci --config-file "$config" --auth security_token "$@"; }
+
+        ids=""
+        [ -n "$SESSION_ID" ] && ids="$SESSION_ID"
+        # 세션 생성 도중 실패해 output이 비어도 표시 이름으로 찾아서 지운다.
+        # shellcheck disable=SC2016  # 백틱은 JMESPath 리터럴이다
+        found="$(oci_cli bastion session list --bastion-id "$BASTION_ID" \
+          --display-name "$session_name" --all \
+          --query 'data[?"lifecycle-state"==`ACTIVE` || "lifecycle-state"==`CREATING`].id' 2>/dev/null \
+          | jq -r '.[]?' 2>/dev/null)" || found=""
+        ids="$(printf '%s\n%s\n' "$ids" "$found" | sed '/^$/d' | sort -u)"
+
+        if [ -z "$ids" ]; then
+          echo "삭제할 Bastion 세션이 없습니다"
+          exit 0
+        fi
+        while IFS= read -r id; do
+          if oci_cli bastion session delete --session-id "$id" --force >/dev/null 2>&1; then
+            echo "Bastion 세션 삭제 요청 완료"
+          else
+            echo "::warning::Bastion 세션 삭제 실패 (TTL 만료 시 자동 삭제됨)"
+          fi
+        done <<< "$ids"
+        exit 0
+
+    - name: Remove SSH key and config
+      shell: bash
+      env:
+        HOST_ALIAS: ${{ inputs.host-alias }}
+      run: |
+        rm -rf "$RUNNER_TEMP/oci-session"
+        rm -f "$HOME/.ssh/oci_bastion_ed25519" "$HOME/.ssh/oci_bastion_ed25519.pub" \
+              "$HOME/.ssh/oci_bastion_known_hosts" "$HOME/.ssh/oci_target_key" \
+              "$HOME/.ssh/oci_target_known_hosts"
+        if [ -f "$HOME/.ssh/config" ]; then
+          sed -i "/^# BEGIN oci-bastion-ssh ${HOST_ALIAS}\$/,/^# END oci-bastion-ssh ${HOST_ALIAS}\$/d" "$HOME/.ssh/config"
+        fi
+        exit 0
