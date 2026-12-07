@@ -119,7 +119,8 @@ runs:
           rm -rf "$dir"
           exit 1
         fi
-        jq -r '.token // empty' "$dir/response.json" > "$dir/token"
+        # 토큰 파일 끝에 개행이 있으면 OCI CLI(PyJWT)가 디코드에 실패하므로 -j(개행 없음)를 쓴다.
+        jq -j '.token // empty' "$dir/response.json" > "$dir/token"
         rm -f "$dir/response.json" "$dir/public.b64" "$dir/public.pem"
         [ -s "$dir/token" ] || { echo "::error::응답에 token이 없습니다"; rm -rf "$dir"; exit 1; }
         echo "::add-mask::$(cat "$dir/token")"
