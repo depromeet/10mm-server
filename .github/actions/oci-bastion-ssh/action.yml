@@ -1,26 +1,31 @@
 name: OCI Bastion SSH
 description: >
-  OCI Bastion 관리형 SSH 세션을 열고, 프라이빗 서브넷의 대상 VM에 접속할 수 있는
-  ~/.ssh/config Host 별칭을 만든다. 같은 job의 마지막에 `if: always()`로
-  `oci-bastion-ssh-cleanup` 액션을 반드시 실행해 세션과 키를 정리해야 한다.
+  GitHub OIDC로 OCI에 인증(oci-oidc-auth)한 뒤 OCI Bastion 관리형 SSH 세션을 열고,
+  프라이빗 서브넷의 대상 VM에 접속할 수 있는 ~/.ssh/config Host 별칭을 만든다.
+  호출하는 job에 `permissions: id-token: write`가 있어야 하며, 같은 job의 마지막에
+  `if: always()`로 `oci-bastion-ssh-cleanup` 액션을 반드시 실행해 세션과 키를 정리해야 한다.
   (composite action에는 post 단계가 없다.)
 
 inputs:
-  oci-user:
-    description: CI 전용 OCI 사용자 OCID (OCI_CLI_USER)
+  oci-domain-url:
+    description: OCI IAM Identity Domain URL
+    required: true
+  oci-client-id:
+    description: 토큰 교환용 Confidential Application client id
+    required: true
+  oci-client-secret:
+    description: 토큰 교환용 Confidential Application client secret
     required: true
   oci-tenancy:
-    description: 테넌시 OCID (OCI_CLI_TENANCY)
-    required: true
-  oci-fingerprint:
-    description: API 서명 키 fingerprint (OCI_CLI_FINGERPRINT)
+    description: 테넌시 OCID
     required: true
   oci-region:
-    description: 리전 식별자. 예) ap-chuncheon-1 (OCI_CLI_REGION)
+    description: 리전 식별자. 예) ap-chuncheon-1
     required: true
-  oci-key-content:
-    description: API 서명 개인 키 PEM 전체 (OCI_CLI_KEY_CONTENT)
-    required: true
+  oidc-audience:
+    description: GitHub OIDC 토큰 audience (Identity Propagation Trust의 client claim 값과 같아야 한다)
+    required: false
+    default: tenminute-oci-token-exchange
   bastion-id:
     description: Bastion OCID
     required: true
@@ -62,32 +67,16 @@ outputs:
 runs:
   using: composite
   steps:
-    # public 레포이므로 PR 이벤트에서는 OCI 시크릿을 절대 쓰지 않는다.
-    - name: Refuse to run on pull_request events
-      shell: bash
-      env:
-        EVENT_NAME: ${{ github.event_name }}
-      run: |
-        case "$EVENT_NAME" in
-          pull_request|pull_request_target)
-            echo "::error::oci-bastion-ssh must not run on $EVENT_NAME events"
-            exit 1
-            ;;
-        esac
-
-    - name: Install OCI CLI
-      shell: bash
-      env:
-        OCI_CLI_VERSION: ${{ inputs.oci-cli-version }}
-      run: |
-        set -euo pipefail
-        python3 -m venv "$RUNNER_TEMP/oci-cli-venv"
-        "$RUNNER_TEMP/oci-cli-venv/bin/pip" install --quiet --disable-pip-version-check "oci-cli==${OCI_CLI_VERSION}"
-        # venv 전체가 아니라 oci 실행 파일만 PATH에 올려 이후 단계의 python/pip을 가리지 않는다.
-        mkdir -p "$RUNNER_TEMP/oci-bin"
-        ln -sf "$RUNNER_TEMP/oci-cli-venv/bin/oci" "$RUNNER_TEMP/oci-bin/oci"
-        echo "$RUNNER_TEMP/oci-bin" >> "$GITHUB_PATH"
-        "$RUNNER_TEMP/oci-bin/oci" --version
+    - name: Authenticate to OCI with GitHub OIDC
+      uses: ./.github/actions/oci-oidc-auth
+      with:
+        domain-url: ${{ inputs.oci-domain-url }}
+        client-id: ${{ inputs.oci-client-id }}
+        client-secret: ${{ inputs.oci-client-secret }}
+        tenancy: ${{ inputs.oci-tenancy }}
+        region: ${{ inputs.oci-region }}
+        audience: ${{ inputs.oidc-audience }}
+        oci-cli-version: ${{ inputs.oci-cli-version }}
 
     - name: Generate one-time SSH key
       shell: bash
@@ -105,11 +94,6 @@ runs:
       id: session
       shell: bash
       env:
-        OCI_CLI_USER: ${{ inputs.oci-user }}
-        OCI_CLI_TENANCY: ${{ inputs.oci-tenancy }}
-        OCI_CLI_FINGERPRINT: ${{ inputs.oci-fingerprint }}
-        OCI_CLI_REGION: ${{ inputs.oci-region }}
-        OCI_CLI_KEY_CONTENT: ${{ inputs.oci-key-content }}
         BASTION_ID: ${{ inputs.bastion-id }}
         TARGET_INSTANCE_ID: ${{ inputs.target-instance-id }}
         TARGET_PRIVATE_IP: ${{ inputs.target-private-ip }}
@@ -120,8 +104,8 @@ runs:
         set -euo pipefail
         session_name="${SESSION_NAME:-gha-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${GITHUB_JOB}}"
 
-        # 설정 파일 없이 OCI_CLI_* 환경 변수만으로 인증한다.
-        oci_cli() { oci --config-file /nonexistent/oci-config "$@"; }
+        # oci-oidc-auth가 만든 OCI 세션 토큰(UPST)으로 인증한다.
+        oci_cli() { oci --config-file "$RUNNER_TEMP/oci-session/config" --auth security_token "$@"; }
 
         # 로그에 OCID와 IP가 남지 않도록 가린다.
         redact() { sed -E 's/ocid1\.[A-Za-z0-9._-]+/<ocid>/g; s/[0-9]{1,3}(\.[0-9]{1,3}){3}/<ip>/g'; }

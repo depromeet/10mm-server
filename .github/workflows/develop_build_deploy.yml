@@ -14,6 +14,10 @@ jobs:
   build-deploy:
     runs-on: ubuntu-latest
     environment: DEV
+    # OIDC 토큰 발급(id-token)과 체크아웃(contents)에 필요한 최소 권한
+    permissions:
+      contents: read
+      id-token: write
     strategy:
       matrix:
         java-version: [ 21 ]
@@ -75,16 +79,16 @@ jobs:
           push: true
           tags: ${{ steps.metadata.outputs.tags }}
 
-      # OCI Bastion 관리형 SSH 세션 열기 (프라이빗 서브넷의 서버는 직접 SSH 접속이 불가능하다)
+      # GitHub OIDC로 OCI에 인증하고 Bastion 관리형 SSH 세션 열기 (프라이빗 서브넷의 서버는 직접 SSH 접속이 불가능하다)
       - name: Open OCI Bastion SSH session
         id: bastion
         uses: ./.github/actions/oci-bastion-ssh
         with:
-          oci-user: ${{ secrets.OCI_CLI_USER }}
+          oci-domain-url: ${{ secrets.OCI_DOMAIN_URL }}
+          oci-client-id: ${{ secrets.OCI_OIDC_CLIENT_ID }}
+          oci-client-secret: ${{ secrets.OCI_OIDC_CLIENT_SECRET }}
           oci-tenancy: ${{ secrets.OCI_CLI_TENANCY }}
-          oci-fingerprint: ${{ secrets.OCI_CLI_FINGERPRINT }}
           oci-region: ${{ secrets.OCI_CLI_REGION }}
-          oci-key-content: ${{ secrets.OCI_CLI_KEY_CONTENT }}
           bastion-id: ${{ secrets.OCI_BASTION_ID }}
           target-instance-id: ${{ secrets.OCI_TARGET_INSTANCE_ID }}
           target-private-ip: ${{ secrets.OCI_TARGET_PRIVATE_IP }}
@@ -139,11 +143,6 @@ jobs:
         if: always()
         uses: ./.github/actions/oci-bastion-ssh-cleanup
         with:
-          oci-user: ${{ secrets.OCI_CLI_USER }}
-          oci-tenancy: ${{ secrets.OCI_CLI_TENANCY }}
-          oci-fingerprint: ${{ secrets.OCI_CLI_FINGERPRINT }}
-          oci-region: ${{ secrets.OCI_CLI_REGION }}
-          oci-key-content: ${{ secrets.OCI_CLI_KEY_CONTENT }}
           bastion-id: ${{ secrets.OCI_BASTION_ID }}
           session-id: ${{ steps.bastion.outputs.session-id }}
           host-alias: ${{ env.DEPLOY_HOST_ALIAS }}

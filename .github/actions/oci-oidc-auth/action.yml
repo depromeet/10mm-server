@@ -1,0 +1,136 @@
+name: OCI OIDC auth
+description: >
+  GitHub Actions OIDC 토큰을 OCI IAM Identity Domain의 토큰 교환 엔드포인트에서
+  OCI 세션 토큰(UPST)으로 교환하고, `oci --auth security_token`으로 쓸 수 있는
+  설정 파일을 $RUNNER_TEMP/oci-session/config 에 만든다. 장기 API 키를 쓰지 않는다.
+  호출하는 job에 `permissions: id-token: write`가 있어야 한다.
+
+inputs:
+  domain-url:
+    description: OCI IAM Identity Domain URL. 예) https://idcs-xxxx.identity.oraclecloud.com
+    required: true
+  client-id:
+    description: 토큰 교환용 Confidential Application의 client id
+    required: true
+  client-secret:
+    description: 토큰 교환용 Confidential Application의 client secret
+    required: true
+  tenancy:
+    description: 테넌시 OCID
+    required: true
+  region:
+    description: 리전 식별자. 예) ap-chuncheon-1
+    required: true
+  audience:
+    description: GitHub OIDC 토큰의 audience. Identity Propagation Trust의 client claim 값과 같아야 한다.
+    required: false
+    default: tenminute-oci-token-exchange
+  oci-cli-version:
+    description: 설치할 oci-cli 버전(고정)
+    required: false
+    default: 3.97.1
+
+runs:
+  using: composite
+  steps:
+    # public 레포이므로 PR 이벤트에서는 OCI 시크릿을 절대 쓰지 않는다.
+    - name: Refuse to run on pull_request events
+      shell: bash
+      env:
+        EVENT_NAME: ${{ github.event_name }}
+      run: |
+        case "$EVENT_NAME" in
+          pull_request|pull_request_target)
+            echo "::error::oci-oidc-auth must not run on $EVENT_NAME events"
+            exit 1
+            ;;
+        esac
+
+    - name: Install OCI CLI
+      shell: bash
+      env:
+        OCI_CLI_VERSION: ${{ inputs.oci-cli-version }}
+      run: |
+        set -euo pipefail
+        python3 -m venv "$RUNNER_TEMP/oci-cli-venv"
+        "$RUNNER_TEMP/oci-cli-venv/bin/pip" install --quiet --disable-pip-version-check "oci-cli==${OCI_CLI_VERSION}"
+        # venv 전체가 아니라 oci 실행 파일만 PATH에 올려 이후 단계의 python/pip을 가리지 않는다.
+        mkdir -p "$RUNNER_TEMP/oci-bin"
+        ln -sf "$RUNNER_TEMP/oci-cli-venv/bin/oci" "$RUNNER_TEMP/oci-bin/oci"
+        echo "$RUNNER_TEMP/oci-bin" >> "$GITHUB_PATH"
+        "$RUNNER_TEMP/oci-bin/oci" --version
+
+    - name: Exchange GitHub OIDC token for OCI session token
+      shell: bash
+      env:
+        DOMAIN_URL: ${{ inputs.domain-url }}
+        CLIENT_ID: ${{ inputs.client-id }}
+        CLIENT_SECRET: ${{ inputs.client-secret }}
+        OCI_TENANCY: ${{ inputs.tenancy }}
+        OCI_REGION: ${{ inputs.region }}
+        AUDIENCE: ${{ inputs.audience }}
+      run: |
+        set -euo pipefail
+        umask 077
+
+        if [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ] || [ -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]; then
+          echo "::error::OIDC 토큰을 발급받을 수 없습니다. job에 'permissions: id-token: write'가 필요합니다."
+          exit 1
+        fi
+        [[ "$DOMAIN_URL" =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?/?$ ]] || { echo "::error::domain-url 형식이 올바르지 않습니다"; exit 1; }
+        [[ "$OCI_REGION" =~ ^[a-z0-9-]+$ ]] || { echo "::error::잘못된 리전 값"; exit 1; }
+        [[ "$AUDIENCE" =~ ^[A-Za-z0-9._:/-]+$ ]] || { echo "::error::잘못된 audience 값"; exit 1; }
+        domain="${DOMAIN_URL%/}"
+
+        dir="$RUNNER_TEMP/oci-session"
+        rm -rf "$dir"; mkdir -p "$dir"
+
+        # redact: 로그에 OCID와 IP가 남지 않게 가린다.
+        redact() { sed -E 's/ocid1\.[A-Za-z0-9._-]+/<ocid>/g; s/[0-9]{1,3}(\.[0-9]{1,3}){3}/<ip>/g'; }
+
+        # 1) GitHub OIDC 토큰 발급 (audience 지정)
+        curl -fsS -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
+          "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=${AUDIENCE}" \
+          | jq -r '.value // empty' > "$dir/github.jwt"
+        [ -s "$dir/github.jwt" ] || { echo "::error::GitHub OIDC 토큰 발급에 실패했습니다"; exit 1; }
+        echo "::add-mask::$(cat "$dir/github.jwt")"
+
+        # 2) 일회용 RSA 키 (세션 토큰에 공개키가 바인딩되고, 요청은 이 개인키로 서명한다)
+        openssl genrsa -out "$dir/key.pem" 2048 2>/dev/null
+        openssl rsa -in "$dir/key.pem" -pubout -out "$dir/public.pem" 2>/dev/null
+        grep -v -- '-----' "$dir/public.pem" | tr -d '\n' > "$dir/public.b64"
+
+        # 3) 토큰 교환. 인증 헤더/토큰은 인자(프로세스 목록)에 노출되지 않게 파일로 넘긴다.
+        printf 'Authorization: Basic %s' "$(printf '%s:%s' "$CLIENT_ID" "$CLIENT_SECRET" | base64 -w0)" > "$dir/auth.hdr"
+        status="$(curl -sS -o "$dir/response.json" -w '%{http_code}' -X POST "$domain/oauth2/v1/token" \
+          -H @"$dir/auth.hdr" \
+          -H 'Content-Type: application/x-www-form-urlencoded' \
+          --data-urlencode 'grant_type=urn:ietf:params:oauth:grant-type:token-exchange' \
+          --data-urlencode 'requested_token_type=urn:oci:token-type:oci-upst' \
+          --data-urlencode "public_key@$dir/public.b64" \
+          --data-urlencode "subject_token@$dir/github.jwt" \
+          --data-urlencode 'subject_token_type=jwt')" || status="000"
+        rm -f "$dir/auth.hdr" "$dir/github.jwt"
+
+        if [ "$status" != "200" ]; then
+          echo "::error::OCI 토큰 교환 실패 (HTTP $status)"
+          # 응답 본문 전체가 아니라 오류 필드만 출력한다.
+          jq -r '[.error, .error_description, .detail, .title] | map(select(. != null)) | .[]' "$dir/response.json" 2>/dev/null | redact || true
+          rm -rf "$dir"
+          exit 1
+        fi
+        jq -r '.token // empty' "$dir/response.json" > "$dir/token"
+        rm -f "$dir/response.json" "$dir/public.b64" "$dir/public.pem"
+        [ -s "$dir/token" ] || { echo "::error::응답에 token이 없습니다"; rm -rf "$dir"; exit 1; }
+        echo "::add-mask::$(cat "$dir/token")"
+
+        # 4) OCI CLI 설정 (security_token 인증)
+        cat > "$dir/config" <<CFG
+        [DEFAULT]
+        tenancy=${OCI_TENANCY}
+        region=${OCI_REGION}
+        key_file=${dir}/key.pem
+        security_token_file=${dir}/token
+        CFG
+        chmod 600 "$dir/config" "$dir/key.pem" "$dir/token"
+        echo "OCI session token ready"

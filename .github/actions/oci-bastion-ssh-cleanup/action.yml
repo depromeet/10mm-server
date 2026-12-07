@@ -1,25 +1,11 @@
 name: OCI Bastion SSH cleanup
 description: >
-  oci-bastion-ssh 액션이 만든 Bastion 세션을 삭제하고 일회용 SSH 키와 설정을 지운다.
-  job의 마지막 단계에서 `if: always()`로 실행한다. 정리에 실패해도 job을 실패시키지 않는다
-  (세션은 TTL이 지나면 어차피 만료된다).
+  oci-bastion-ssh 액션이 만든 Bastion 세션을 삭제하고 일회용 SSH 키, OCI 세션 토큰과 키를 지운다.
+  oci-oidc-auth가 만든 세션 토큰을 재사용하므로 별도 인증 입력이 필요 없다.
+  job의 마지막 단계에서 `if: always()`로 실행한다. 세션이 만들어지지 않았거나 정리에 실패해도
+  job을 실패시키지 않는다(세션은 TTL이 지나면 어차피 만료된다).
 
 inputs:
-  oci-user:
-    description: CI 전용 OCI 사용자 OCID (OCI_CLI_USER)
-    required: true
-  oci-tenancy:
-    description: 테넌시 OCID (OCI_CLI_TENANCY)
-    required: true
-  oci-fingerprint:
-    description: API 서명 키 fingerprint (OCI_CLI_FINGERPRINT)
-    required: true
-  oci-region:
-    description: 리전 식별자 (OCI_CLI_REGION)
-    required: true
-  oci-key-content:
-    description: API 서명 개인 키 PEM 전체 (OCI_CLI_KEY_CONTENT)
-    required: true
   bastion-id:
     description: Bastion OCID
     required: true
@@ -42,11 +28,6 @@ runs:
     - name: Delete Bastion session
       shell: bash
       env:
-        OCI_CLI_USER: ${{ inputs.oci-user }}
-        OCI_CLI_TENANCY: ${{ inputs.oci-tenancy }}
-        OCI_CLI_FINGERPRINT: ${{ inputs.oci-fingerprint }}
-        OCI_CLI_REGION: ${{ inputs.oci-region }}
-        OCI_CLI_KEY_CONTENT: ${{ inputs.oci-key-content }}
         BASTION_ID: ${{ inputs.bastion-id }}
         SESSION_ID: ${{ inputs.session-id }}
         SESSION_NAME: ${{ inputs.session-name }}
@@ -54,11 +35,12 @@ runs:
         set -uo pipefail
         session_name="${SESSION_NAME:-gha-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${GITHUB_JOB}}"
 
-        if ! command -v oci >/dev/null 2>&1; then
-          echo "oci CLI가 없어 세션 삭제를 건너뜁니다 (세션이 만들어지기 전에 실패한 것으로 보임)"
+        config="$RUNNER_TEMP/oci-session/config"
+        if ! command -v oci >/dev/null 2>&1 || [ ! -f "$config" ]; then
+          echo "OCI 인증 정보가 없어 세션 삭제를 건너뜁니다 (세션이 만들어지기 전에 실패한 것으로 보임)"
           exit 0
         fi
-        oci_cli() { oci --config-file /nonexistent/oci-config "$@"; }
+        oci_cli() { oci --config-file "$config" --auth security_token "$@"; }
 
         ids=""
         [ -n "$SESSION_ID" ] && ids="$SESSION_ID"
@@ -88,6 +70,7 @@ runs:
       env:
         HOST_ALIAS: ${{ inputs.host-alias }}
       run: |
+        rm -rf "$RUNNER_TEMP/oci-session"
         rm -f "$HOME/.ssh/oci_bastion_ed25519" "$HOME/.ssh/oci_bastion_ed25519.pub" \
               "$HOME/.ssh/oci_bastion_known_hosts"
         if [ -f "$HOME/.ssh/config" ]; then
