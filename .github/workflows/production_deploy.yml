@@ -10,26 +10,79 @@ on:
 env:
   DOCKERHUB_USERNAME: tenminutes
   DOCKERHUB_IMAGE_NAME: 10mm-server
+  DEPLOY_DIR: /home/ubuntu # 서버의 배포 디렉터리 (docker-compose.yaml, .env, deploy/, nginx/가 있는 곳)
+  DEPLOY_HOST_ALIAS: oci-deploy-target # oci-bastion-ssh 액션이 ~/.ssh/config에 만드는 Host 별칭
 
 jobs:
   deploy:
     runs-on: ubuntu-latest
     environment: PROD
     steps:
-      # EC2로 배포
-      - name: Deploy to EC2 Server
-        uses: appleboy/ssh-action@master
+      # 로컬 composite action을 쓰기 위한 체크아웃
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # 배포할 이미지 태그 계산 (production_build_deploy.yml의 type=semver 태그는 v 접두사가 없다)
+      - name: Resolve image
+        id: image
         env:
-          IMAGE_FULL_URL: ${{ steps.metadata.outputs.tags }}
-          DOCKERHUB_IMAGE_NAME: ${{ env.DOCKERHUB_IMAGE_NAME }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          version="${VERSION#v}"
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-.+][0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::version은 1.2.3 또는 v1.2.3 형식이어야 합니다"
+            exit 1
+          fi
+          echo "url=$DOCKERHUB_USERNAME/$DOCKERHUB_IMAGE_NAME:$version" >> "$GITHUB_OUTPUT"
+
+      # OCI Bastion 관리형 SSH 세션 열기 (프라이빗 서브넷의 서버는 직접 SSH 접속이 불가능하다)
+      - name: Open OCI Bastion SSH session
+        id: bastion
+        uses: ./.github/actions/oci-bastion-ssh
         with:
-          host: ${{ secrets.EC2_HOST }}
-          username: ${{ secrets.EC2_USERNAME }}
-          key: ${{ secrets.EC2_PRIVATE_KEY }}
-          envs: IMAGE_FULL_URL, DOCKERHUB_IMAGE_NAME # docker-compose.yml 에서 사용할 환경 변수
-          script: |
-            echo "${{ secrets.DOCKERHUB_ACCESS_TOKEN }}" | docker login -u "${{ env.DOCKERHUB_USERNAME }}" --password-stdin
-            if [ -f deploy/migrate-redis-volume.sh ]; then sh deploy/migrate-redis-volume.sh || exit 1; fi
-            docker compose up -d
-            docker exec -d nginx nginx -s reload
-            docker image prune -a -f
+          oci-user: ${{ secrets.OCI_CLI_USER }}
+          oci-tenancy: ${{ secrets.OCI_CLI_TENANCY }}
+          oci-fingerprint: ${{ secrets.OCI_CLI_FINGERPRINT }}
+          oci-region: ${{ secrets.OCI_CLI_REGION }}
+          oci-key-content: ${{ secrets.OCI_CLI_KEY_CONTENT }}
+          bastion-id: ${{ secrets.OCI_BASTION_ID }}
+          target-instance-id: ${{ secrets.OCI_TARGET_INSTANCE_ID }}
+          target-private-ip: ${{ secrets.OCI_TARGET_PRIVATE_IP }}
+          host-alias: ${{ env.DEPLOY_HOST_ALIAS }}
+
+      # 서버로 배포
+      - name: Deploy to server
+        env:
+          IMAGE_FULL_URL: ${{ steps.image.outputs.url }}
+          DOCKERHUB_ACCESS_TOKEN: ${{ secrets.DOCKERHUB_ACCESS_TOKEN }}
+        run: |
+          {
+            printf 'export IMAGE_FULL_URL=%q\n' "$IMAGE_FULL_URL"
+            printf 'export DOCKERHUB_IMAGE_NAME=%q\n' "$DOCKERHUB_IMAGE_NAME"
+            printf 'DOCKERHUB_USERNAME=%q\n' "$DOCKERHUB_USERNAME"
+            printf 'DOCKERHUB_ACCESS_TOKEN=%q\n' "$DOCKERHUB_ACCESS_TOKEN"
+            printf 'DEPLOY_DIR=%q\n' "$DEPLOY_DIR"
+            cat <<'REMOTE'
+          set -e
+          cd "$DEPLOY_DIR"
+          echo "$DOCKERHUB_ACCESS_TOKEN" | docker login -u "$DOCKERHUB_USERNAME" --password-stdin
+          if [ -f deploy/migrate-redis-volume.sh ]; then sh deploy/migrate-redis-volume.sh </dev/null || exit 1; fi
+          docker compose up -d </dev/null
+          docker exec -d nginx nginx -s reload
+          docker image prune -a -f </dev/null
+          REMOTE
+          } | ssh "$DEPLOY_HOST_ALIAS" 'bash -s'
+
+      # Bastion 세션 삭제 및 일회용 키 제거 (앞 단계가 실패해도 항상 실행)
+      - name: Close OCI Bastion SSH session
+        if: always()
+        uses: ./.github/actions/oci-bastion-ssh-cleanup
+        with:
+          oci-user: ${{ secrets.OCI_CLI_USER }}
+          oci-tenancy: ${{ secrets.OCI_CLI_TENANCY }}
+          oci-fingerprint: ${{ secrets.OCI_CLI_FINGERPRINT }}
+          oci-region: ${{ secrets.OCI_CLI_REGION }}
+          oci-key-content: ${{ secrets.OCI_CLI_KEY_CONTENT }}
+          bastion-id: ${{ secrets.OCI_BASTION_ID }}
+          session-id: ${{ steps.bastion.outputs.session-id }}
+          host-alias: ${{ env.DEPLOY_HOST_ALIAS }}

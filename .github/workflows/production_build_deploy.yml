@@ -8,6 +8,8 @@ on:
 env:
   DOCKERHUB_USERNAME: tenminutes
   DOCKERHUB_IMAGE_NAME: 10mm-server
+  DEPLOY_DIR: /home/ubuntu # 서버의 배포 디렉터리 (docker-compose.yaml, .env, deploy/, nginx/가 있는 곳)
+  DEPLOY_HOST_ALIAS: oci-deploy-target # oci-bastion-ssh 액션이 ~/.ssh/config에 만드는 Host 별칭
 
 jobs:
   build-deploy:
@@ -85,36 +87,30 @@ jobs:
           push: true
           tags: ${{ steps.metadata.outputs.tags }}
 
+      # OCI Bastion 관리형 SSH 세션 열기 (프라이빗 서브넷의 서버는 직접 SSH 접속이 불가능하다)
+      - name: Open OCI Bastion SSH session
+        id: bastion
+        uses: ./.github/actions/oci-bastion-ssh
+        with:
+          oci-user: ${{ secrets.OCI_CLI_USER }}
+          oci-tenancy: ${{ secrets.OCI_CLI_TENANCY }}
+          oci-fingerprint: ${{ secrets.OCI_CLI_FINGERPRINT }}
+          oci-region: ${{ secrets.OCI_CLI_REGION }}
+          oci-key-content: ${{ secrets.OCI_CLI_KEY_CONTENT }}
+          bastion-id: ${{ secrets.OCI_BASTION_ID }}
+          target-instance-id: ${{ secrets.OCI_TARGET_INSTANCE_ID }}
+          target-private-ip: ${{ secrets.OCI_TARGET_PRIVATE_IP }}
+          host-alias: ${{ env.DEPLOY_HOST_ALIAS }}
+
       # 서버로 docker-compose 파일 전송
-      - name: Copy docker-compose file to EC2
-        uses: burnett01/rsync-deployments@7.0.1
-        with:
-          switches: -avzr --delete
-          remote_host: ${{ secrets.EC2_HOST }}
-          remote_user: ${{ secrets.EC2_USERNAME }}
-          remote_key: ${{ secrets.EC2_PRIVATE_KEY }}
-          path: docker-compose.yaml
-          remote_path: /home/ec2-user/
+      - name: Copy docker-compose file to server
+        run: rsync -az --delete -e ssh docker-compose.yaml "$DEPLOY_HOST_ALIAS:$DEPLOY_DIR/"
 
-      - name: Copy deploy scripts to EC2
-        uses: burnett01/rsync-deployments@7.0.1
-        with:
-          switches: -avzr --delete
-          remote_host: ${{ secrets.EC2_HOST }}
-          remote_user: ${{ secrets.EC2_USERNAME }}
-          remote_key: ${{ secrets.EC2_PRIVATE_KEY }}
-          path: ./scripts/deploy
-          remote_path: /home/ec2-user/
+      - name: Copy deploy scripts to server
+        run: rsync -az --delete -e ssh ./scripts/deploy "$DEPLOY_HOST_ALIAS:$DEPLOY_DIR/"
 
-      - name: Copy default.conf to EC2
-        uses: burnett01/rsync-deployments@7.0.1
-        with:
-          switches: -avzr --delete
-          remote_host: ${{ secrets.EC2_HOST }}
-          remote_user: ${{ secrets.EC2_USERNAME }}
-          remote_key: ${{ secrets.EC2_PRIVATE_KEY }}
-          path: ./nginx
-          remote_path: /home/ec2-user/
+      - name: Copy default.conf to server
+        run: rsync -az --delete -e ssh ./nginx "$DEPLOY_HOST_ALIAS:$DEPLOY_DIR/"
 
       # 슬랙으로 빌드 스캔 결과 전송
       - name: Send to slack
@@ -127,19 +123,39 @@ jobs:
         env:
           SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
 
-      # EC2로 배포
-      - name: Deploy to EC2 Server
-        uses: appleboy/ssh-action@master
+      # 서버로 배포
+      - name: Deploy to server
         env:
           IMAGE_FULL_URL: ${{ steps.metadata.outputs.tags }}
+          DOCKERHUB_ACCESS_TOKEN: ${{ secrets.DOCKERHUB_ACCESS_TOKEN }}
+        run: |
+          {
+            printf 'export IMAGE_FULL_URL=%q\n' "$IMAGE_FULL_URL"
+            printf 'export DOCKERHUB_IMAGE_NAME=%q\n' "$DOCKERHUB_IMAGE_NAME"
+            printf 'DOCKERHUB_USERNAME=%q\n' "$DOCKERHUB_USERNAME"
+            printf 'DOCKERHUB_ACCESS_TOKEN=%q\n' "$DOCKERHUB_ACCESS_TOKEN"
+            printf 'DEPLOY_DIR=%q\n' "$DEPLOY_DIR"
+            cat <<'REMOTE'
+          set -e
+          cd "$DEPLOY_DIR"
+          echo "$DOCKERHUB_ACCESS_TOKEN" | docker login -u "$DOCKERHUB_USERNAME" --password-stdin
+          if [ -f deploy/migrate-redis-volume.sh ]; then sh deploy/migrate-redis-volume.sh </dev/null || exit 1; fi
+          docker compose up -d </dev/null
+          docker exec -d nginx nginx -s reload
+          docker image prune -a -f </dev/null
+          REMOTE
+          } | ssh "$DEPLOY_HOST_ALIAS" 'bash -s'
+
+      # Bastion 세션 삭제 및 일회용 키 제거 (앞 단계가 실패해도 항상 실행)
+      - name: Close OCI Bastion SSH session
+        if: always()
+        uses: ./.github/actions/oci-bastion-ssh-cleanup
         with:
-          host: ${{ secrets.EC2_HOST }}
-          username: ${{ secrets.EC2_USERNAME }}
-          key: ${{ secrets.EC2_PRIVATE_KEY }}
-          envs: IMAGE_FULL_URL, DOCKERHUB_IMAGE_NAME # docker-compose.yml 에서 사용할 환경 변수
-          script: |
-            echo "${{ secrets.DOCKERHUB_ACCESS_TOKEN }}" | docker login -u "${{ env.DOCKERHUB_USERNAME }}" --password-stdin
-            if [ -f deploy/migrate-redis-volume.sh ]; then sh deploy/migrate-redis-volume.sh || exit 1; fi
-            docker compose up -d
-            docker exec -d nginx nginx -s reload
-            docker image prune -a -f
+          oci-user: ${{ secrets.OCI_CLI_USER }}
+          oci-tenancy: ${{ secrets.OCI_CLI_TENANCY }}
+          oci-fingerprint: ${{ secrets.OCI_CLI_FINGERPRINT }}
+          oci-region: ${{ secrets.OCI_CLI_REGION }}
+          oci-key-content: ${{ secrets.OCI_CLI_KEY_CONTENT }}
+          bastion-id: ${{ secrets.OCI_BASTION_ID }}
+          session-id: ${{ steps.bastion.outputs.session-id }}
+          host-alias: ${{ env.DEPLOY_HOST_ALIAS }}
