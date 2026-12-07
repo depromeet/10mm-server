@@ -1,11 +1,12 @@
 name: OCI Bastion SSH
 description: >
-  GitHub OIDC로 OCI에 인증(oci-oidc-auth)한 뒤 OCI Bastion 세션(기본: 포트 포워딩)을 열고,
+  GitHub OIDC로 OCI에 인증(oci-oidc-auth)한 뒤 OCI Bastion 세션(기본: 관리형 SSH)을 열고,
   프라이빗 서브넷의 대상 VM에 접속할 수 있는 ~/.ssh/config Host 별칭을 만든다.
-  포트 포워딩 세션은 일회용 키를 Bastion 인증에만 쓰므로, VM 로그인에는 VM에 등록된 키
-  (ssh-private-key)가 필요하다. 호출하는 job에 `permissions: id-token: write`가 있어야 하며,
-  같은 job의 마지막에 `if: always()`로 `oci-bastion-ssh-cleanup` 액션을 반드시 실행해
-  세션과 키를 정리해야 한다. (composite action에는 post 단계가 없다.)
+  관리형 SSH는 일회용 키가 VM에 주입되므로 장기 SSH 키가 필요 없다(대상 VM의 Bastion 플러그인이
+  동작해야 한다). 선택 옵션인 포트 포워딩은 VM에 등록된 키(ssh-private-key)로 로그인한다.
+  호출하는 job에 `permissions: id-token: write`가 있어야 하며, 같은 job의 마지막에
+  `if: always()`로 `oci-bastion-ssh-cleanup` 액션을 반드시 실행해 세션과 키를 정리해야 한다.
+  (composite action에는 post 단계가 없다.)
 
 inputs:
   oci-domain-url:
@@ -32,12 +33,13 @@ inputs:
     required: true
   session-type:
     description: >
-      Bastion 세션 유형. port-forwarding(기본) 또는 managed-ssh.
+      Bastion 세션 유형. managed-ssh(기본) 또는 port-forwarding.
       managed-ssh는 대상 VM의 Bastion 플러그인이 응답해야 하며, 일회용 키로 VM에 로그인한다.
+      port-forwarding은 VM에 등록된 키(ssh-private-key)로 로그인한다.
     required: false
-    default: port-forwarding
+    default: managed-ssh
   target-instance-id:
-    description: 대상 VM(인스턴스) OCID. managed-ssh일 때만 필요하다.
+    description: 대상 VM(인스턴스) OCID. managed-ssh일 때 필요하다.
     required: false
     default: ""
   target-private-ip:
@@ -45,14 +47,15 @@ inputs:
     required: true
   ssh-private-key:
     description: >
-      port-forwarding일 때 VM 로그인에 쓰는 개인 키(VM의 authorized_keys에 등록된 키) 전체.
-      check-login이 false이면 비워도 된다.
+      session-type이 port-forwarding일 때만 필요한 VM 로그인용 개인 키(VM의 authorized_keys에 등록된 키) 전체.
+      managed-ssh에서는 쓰지 않는다.
     required: false
     default: ""
   ssh-known-hosts:
     description: >
-      대상 VM의 host key를 고정하는 known_hosts 내용. 줄마다 `<호스트> <키종류> <키>` 형식이며
+      (선택) 대상 VM의 host key를 고정하는 known_hosts 내용. 줄마다 `<호스트> <키종류> <키>` 형식이며
       호스트 필드는 무시하고 키 종류와 키 값만 사용한다. 비우면 최초 접속 시 accept-new로 기록한다(경고).
+      session-type과 무관하게 쓸 수 있다.
     required: false
     default: ""
   check-login:
@@ -224,7 +227,7 @@ runs:
           echo "::endgroup::"
         }
 
-        # 상한 10분(5초 x 120). managed-ssh는 대상 VM의 Bastion 플러그인이 응답하지 않으면 계속 CREATING에 머문다.
+        # 상한 10분(5초 x 120). managed-ssh는 대상 VM의 Bastion 플러그인(에이전트)이 응답하지 않으면 계속 CREATING에 머물다 FAILED가 된다.
         max_attempts=120
         state=""
         for ((i = 1; i <= max_attempts; i++)); do
