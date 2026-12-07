@@ -39,7 +39,7 @@ jobs:
           fi
           echo "url=$DOCKERHUB_USERNAME/$DOCKERHUB_IMAGE_NAME:$version" >> "$GITHUB_OUTPUT"
 
-      # GitHub OIDC로 OCI에 인증하고 Bastion 관리형 SSH 세션 열기 (프라이빗 서브넷의 서버는 직접 SSH 접속이 불가능하다)
+      # GitHub OIDC로 OCI에 인증하고 Bastion 포트 포워딩 세션 열기 (프라이빗 서브넷의 서버는 직접 SSH 접속이 불가능하다)
       - name: Open OCI Bastion SSH session
         id: bastion
         uses: ./.github/actions/oci-bastion-ssh
@@ -52,6 +52,8 @@ jobs:
           bastion-id: ${{ secrets.OCI_BASTION_ID }}
           target-instance-id: ${{ secrets.OCI_TARGET_INSTANCE_ID }}
           target-private-ip: ${{ secrets.OCI_TARGET_PRIVATE_IP }}
+          ssh-private-key: ${{ secrets.SERVER_SSH_PRIVATE_KEY }}
+          ssh-known-hosts: ${{ secrets.SERVER_SSH_KNOWN_HOSTS }}
           host-alias: ${{ env.DEPLOY_HOST_ALIAS }}
 
       # 서버로 배포

@@ -1,6 +1,6 @@
 name: OCI Bastion SSH cleanup
 description: >
-  oci-bastion-ssh 액션이 만든 Bastion 세션을 삭제하고 일회용 SSH 키, OCI 세션 토큰과 키를 지운다.
+  oci-bastion-ssh 액션이 만든 Bastion 세션을 삭제하고 일회용 SSH 키, VM 로그인 키, OCI 세션 토큰과 키를 지운다.
   oci-oidc-auth가 만든 세션 토큰을 재사용하므로 별도 인증 입력이 필요 없다.
   job의 마지막 단계에서 `if: always()`로 실행한다. 세션이 만들어지지 않았거나 정리에 실패해도
   job을 실패시키지 않는다(세션은 TTL이 지나면 어차피 만료된다).
@@ -72,7 +72,8 @@ runs:
       run: |
         rm -rf "$RUNNER_TEMP/oci-session"
         rm -f "$HOME/.ssh/oci_bastion_ed25519" "$HOME/.ssh/oci_bastion_ed25519.pub" \
-              "$HOME/.ssh/oci_bastion_known_hosts"
+              "$HOME/.ssh/oci_bastion_known_hosts" "$HOME/.ssh/oci_target_key" \
+              "$HOME/.ssh/oci_target_known_hosts"
         if [ -f "$HOME/.ssh/config" ]; then
           sed -i "/^# BEGIN oci-bastion-ssh ${HOST_ALIAS}\$/,/^# END oci-bastion-ssh ${HOST_ALIAS}\$/d" "$HOME/.ssh/config"
         fi
