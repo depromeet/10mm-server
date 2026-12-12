@@ -22,6 +22,9 @@ import java.time.LocalDateTime;
 import java.time.YearMonth;
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.dao.DataAccessException;
@@ -43,11 +46,14 @@ public class MissionRecordService {
     private final MissionRecordTtlRepository missionRecordTtlRepository;
     private final Clock clock;
 
+    private static final ExecutorService VIRTUAL_THREAD_EXECUTOR =
+            Executors.newVirtualThreadPerTaskExecutor();
+
     public MissionRecordCreateResponse createMissionRecord(MissionRecordCreateRequest request) {
         long diffHour = Duration.between(request.startedAt(), request.finishedAt()).toHours();
         validateMissionRecordDurationOverTime(diffHour);
 
-        final Mission mission = findMissionById(request.missionId());
+        final Mission mission = findMissionByIdAsync(request.missionId());
         final Member member = memberUtil.getCurrentMember();
 
         Duration duration =
@@ -90,6 +96,12 @@ public class MissionRecordService {
         if (missionRecordRepository.isCompletedMissionExistsToday(missionId)) {
             throw new CustomException(ErrorCode.MISSION_RECORD_ALREADY_EXISTS_TODAY);
         }
+    }
+
+    private Mission findMissionByIdAsync(Long missionId) {
+        return CompletableFuture.supplyAsync(
+                        () -> findMissionById(missionId), VIRTUAL_THREAD_EXECUTOR)
+                .join();
     }
 
     private Mission findMissionById(Long missionId) {
